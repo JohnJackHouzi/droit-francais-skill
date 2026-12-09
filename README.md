@@ -112,8 +112,8 @@ Les bases françaises sont reconstruites à partir des dumps officiels de la DIL
 
 | Offre | Prix | Ce qui est inclus |
 |---|---|---|
-| Essai | 0 € | 20 appels d'outils par jour et par IP sur l'adresse publique, sans inscription |
-| Particulier | 4,99 € / mois, sans engagement | Adresse personnelle, 500 appels d'outils par jour (usage personnel), résiliable à tout moment : [s'abonner](https://droit.studjoow.com/abonnement) |
+| Essai | 0 € | 500 appels d'outils par jour et par IP sur l'adresse publique, sans inscription |
+| Particulier | 4,99 € / mois, sans engagement | Adresse personnelle, 3 000 appels d'outils par jour (usage personnel), résiliable à tout moment : [s'abonner](https://droit.studjoow.com/abonnement) |
 | Pro | 19 € / mois ou 190 € / an | 3 000 appels d'outils par jour, facture au nom de l'entreprise, support prioritaire : [offre Pro](https://droit.studjoow.com/abonnement?offre=pro) |
 | Auto-hébergé | 0 € | Code libre (MIT), vos serveurs et vos bases : [voir plus bas](#héberger-son-propre-serveur) |
 
