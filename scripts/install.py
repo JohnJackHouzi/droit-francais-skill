@@ -169,10 +169,11 @@ def fts_present(db):
         con.close()
 
 
-def mettre_a_jour():
+def mettre_a_jour(demarrage=False):
+    # Un index manquant se crée la nuit : il fait lire toute la base, à éviter au redémarrage en pleine journée.
     for script in ("update_legi.py", "update_juri.py", "update_eu.py"):
         try:
-            run(script)
+            run(script, *(["--sans-index"] if demarrage and script == "update_legi.py" else []))
         except subprocess.CalledProcessError as exc:
             log("échec %s (code %s), nouvel essai au prochain passage" % (script, exc.returncode))
     liens = os.path.join(os.environ.get("DROIT_DATA", "/data"), "liens.sqlite")
@@ -217,7 +218,7 @@ def main():
         log("installation terminée")
     if not args.service:
         return
-    mettre_a_jour()
+    mettre_a_jour(demarrage=True)
     while True:
         attendre(args.heure)
         mettre_a_jour()

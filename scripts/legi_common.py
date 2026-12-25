@@ -89,6 +89,11 @@ CREATE INDEX IF NOT EXISTS ix_cont_idcc ON conteneurs(idcc);
 CREATE INDEX IF NOT EXISTS ix_ct_texte ON conteneur_textes(texte_id);
 """
 
+# Plan d'un code (dates, numéros, sections) sans relire le contenu des articles. Réservé aux textes sans version au
+# Journal officiel, c'est-à-dire surtout aux codes : les autres sont assez courts pour s'en passer.
+PLAN_TEXTES = "texte_id >= 'LEGITEXT' AND texte_id < 'LEGITEXU'"
+INDEX_PLAN = "CREATE INDEX IF NOT EXISTS ix_art_plan ON articles(texte_id, date_debut, date_fin, num, chemin) WHERE " + PLAN_TEXTES
+
 FTS = """
 CREATE VIRTUAL TABLE IF NOT EXISTS articles_fts USING fts5(
   contenu, num, texte_titre, titre_art,
@@ -516,7 +521,7 @@ def init_db(con):
 
 
 def finalize(con, rebuild_fts=True):
-    con.executescript(INDEXES)
+    con.executescript(INDEXES + INDEX_PLAN)
     con.execute("UPDATE textes SET idcc = (SELECT c.idcc FROM conteneur_textes ct JOIN conteneurs c "
                 "ON c.id = ct.conteneur_id WHERE ct.texte_id = textes.id LIMIT 1) "
                 "WHERE base = 'kali' AND idcc IS NULL")

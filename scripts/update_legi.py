@@ -140,6 +140,7 @@ def main():
     ap.add_argument("--jour", help="n'appliquer que les archives de ce jour YYYYMMDD (test)")
     ap.add_argument("--garder", action="store_true", help="conserver les .tar.gz téléchargés")
     ap.add_argument("--liste", action="store_true", help="afficher ce qui serait appliqué et sortir")
+    ap.add_argument("--sans-index", action="store_true", help="ne pas créer l'index du plan des codes s'il manque (lecture de toute la base)")
     ap.add_argument("--workers", type=int, default=max(2, (os.cpu_count() or 4) - 1))
     args = ap.parse_args()
 
@@ -188,6 +189,9 @@ def main():
                     os.remove(dest)
     con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("derniere_mise_a_jour", time.strftime("%Y-%m-%d %H:%M:%S")))
     con.commit()
+    if not args.sans_index and not args.liste:
+        con.execute(lc.INDEX_PLAN)
+        con.commit()
     con.close()
 
 

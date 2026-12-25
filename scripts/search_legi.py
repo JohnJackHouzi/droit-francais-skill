@@ -352,9 +352,7 @@ def cmd_recherche(args):
 def cmd_codes(args):
     con = open_db(args)
     rows = con.execute(
-        "SELECT t.*, (SELECT count(*) FROM articles a WHERE a.texte_id = t.cid) AS n_all, "
-        "(SELECT count(*) FROM articles a WHERE a.texte_id = t.cid AND (a.date_fin IS NULL) AND a.etat LIKE 'VIGUEUR%') AS n_vig "
-        "FROM textes t WHERE t.base='legi' AND t.nature='CODE' ORDER BY t.etat LIKE 'VIGUEUR%' DESC, t.titrefull").fetchall()
+        "SELECT * FROM textes WHERE base='legi' AND nature='CODE' ORDER BY etat LIKE 'VIGUEUR%' DESC, titrefull").fetchall()
     flt = fold(args.filtre) if args.filtre else None
     shown = 0
     for r in rows:
@@ -362,10 +360,18 @@ def cmd_codes(args):
         if flt and flt not in fold(name):
             continue
         shown += 1
-        print("%s | %s | état : %s | %d articles en vigueur / %d versions | modif. %s" % (
-            r["id"], name, r["etat"], r["n_vig"], r["n_all"], r["derniere_modif"] or "?"))
+        print("%s | %s | état : %s | modif. %s" % (r["id"], name, r["etat"], r["derniere_modif"] or "?"))
         print("    %s" % link_texte(r["id"], "legi", "CODE"))
     print("\n%d code(s)." % shown)
+
+
+def articles_du_plan(con, tid, clause, params):
+    """(numéro, chemin) des articles d'un texte, par l'index du plan s'il existe : un code a des dizaines de milliers de versions."""
+    index = ""
+    if tid.startswith("LEGITEXT") and con.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_art_plan'").fetchone():
+        index, clause = "INDEXED BY ix_art_plan", lc.PLAN_TEXTES + " AND " + clause
+    rows = con.execute("SELECT rowid, num, chemin FROM articles %s WHERE texte_id = ? AND %s" % (index, clause), [tid] + params).fetchall()
+    return sorted(rows, key=lambda a: (natural_key(a["num"]), lc.norm_num(a["num"]), a["rowid"]))
 
 
 def cmd_texte(args):
@@ -420,8 +426,11 @@ def cmd_texte(args):
     cl, cp = date_clause(date, "")
     if r["base"] == "jorf":
         cl, cp = "1=1", []
-    rows = con.execute("SELECT * FROM articles WHERE texte_id = ? AND " + cl, [tid] + cp).fetchall()
-    rows.sort(key=lambda a: natural_key(a["num"]))
+    if args.contenu:
+        rows = con.execute("SELECT * FROM articles WHERE texte_id = ? AND " + cl, [tid] + cp).fetchall()
+        rows.sort(key=lambda a: natural_key(a["num"]))
+    else:
+        rows = articles_du_plan(con, tid, cl, cp)
     total = con.execute("SELECT count(*) FROM articles WHERE texte_id = ?", (tid,)).fetchone()[0]
     print("\n%d article(s) applicable(s) le %s (%d versions au total dans la base)." % (
         len(rows), "date de publication" if r["base"] == "jorf" else date, total))
