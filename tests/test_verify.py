@@ -23,6 +23,7 @@ CGI, CGI3 = ("LEGITEXT000006069577", "Code général des impôts"), ("LEGITEXT00
 LPF = ("LEGITEXT000006069583", "Livre des procédures fiscales")
 CIBS = ("LEGITEXT000044595989", "Code des impositions sur les biens et services")
 TRAVAIL = ("LEGITEXT000006072050", "Code du travail")
+ELECTORAL, URBANISME = ("LEGITEXT000006070239", "Code électoral"), ("LEGITEXT000006074075", "Code de l'urbanisme")
 NOTA_283 = ("Conformément à l'article 1 du Décret n° 2026-177 du 11 mars 2026, ces dispositions entrent en vigueur le lendemain "
             "de la publication dudit décret, soit le 14 mars 2026.\nConformément au 27° de l’article 9, à l'article 15 et à "
             "l’article 49 de l’ordonnance n° 2025-1247 du 17 décembre 2025, ces dispositions, à l’exception de celles "
@@ -40,6 +41,8 @@ ARTICLES = [
     (CIBS, "L211-96", "LEGIARTI000054526688", "2027-01-01", None, "VIGUEUR_DIFF", None, "situé en territoire tiers."),
     (TRAVAIL, "L122-4", "LEGIARTI000006646841", "1974-09-29", "1991-01-20", "MODIFIE", None, "ancienne version"),
     (TRAVAIL, "L122-4", "LEGIARTI000006646842", "1991-01-20", "2008-05-01", "ABROGE", None, "dernière version"),
+    (ELECTORAL, "LO141", "LEGIARTI000052081098", "2026-01-01", None, "VIGUEUR", None, "mandat"),
+    (URBANISME, "L111-1", "LEGIARTI000031210169", "2016-01-01", None, "VIGUEUR", None, "règlement national d'urbanisme"),
 ]
 
 
@@ -107,6 +110,22 @@ class VerifierReferences(unittest.TestCase):
                 self.assertTrue(sortie.startswith("[OK] Livre des procédures fiscales, art. R*"), sortie)
                 self.assertEqual(code, 0)
 
+    def test_article_de_loi_organique(self):
+        for ref in ("Code électoral LO141", "Code électoral L.O. 141", "Code électoral, article LO 141"):
+            with self.subTest(ref):
+                sortie, code = self.verifier(ref)
+                self.assertTrue(sortie.startswith("[OK] Code électoral, art. LO141 "), sortie)
+                self.assertEqual(code, 0)
+        # L141 et LO141 sont deux numéros différents : l'un ne vaut pas pour l'autre.
+        self.assertIn("INTROUVABLE", self.verifier("Code électoral L141")[0])
+
+    def test_apostrophe_courbe(self):
+        for ref in ("Code de l\u2019urbanisme L111-1", "Code de l'urbanisme L111-1"):
+            with self.subTest(ref):
+                sortie, code = self.verifier(ref)
+                self.assertTrue(sortie.startswith("[OK] Code de l'urbanisme, art. L111-1 "), sortie)
+                self.assertEqual(code, 0)
+
     def test_pas_encore_en_vigueur(self):
         ref = "Code des impositions sur les biens et services L211-96"
         sortie, code = self.verifier(ref, "--quote", "situé en territoire tiers")
@@ -118,7 +137,8 @@ class VerifierReferences(unittest.TestCase):
         self.assertTrue(self.verifier(ref, "--date", "2027-01-01")[0].startswith("[OK]"))
 
     def test_reference_inventee(self):
-        for ref in ("Code du travail L9999-99", "Livre des procédures fiscales R*999-1", "Code imaginaire 283"):
+        for ref in ("Code du travail L9999-99", "Livre des procédures fiscales R*999-1", "Code imaginaire 283",
+                    "Code électoral LO9999", "Code de l\u2019urbanisme L9999-1"):
             with self.subTest(ref):
                 sortie, code = self.verifier(ref)
                 self.assertEqual(sortie, f"[INTROUVABLE] {ref} : ne pas citer cette référence\n")
@@ -136,6 +156,8 @@ class VerifierReferences(unittest.TestCase):
         with mock.patch.object(verify, "NUM_FREQUENT", 0):
             self.test_abrogation_a_venir_encore_applicable()
             self.test_abrogation_echue()
+            self.test_article_de_loi_organique()
+            self.test_apostrophe_courbe()
             self.test_pas_encore_en_vigueur()
             self.test_reference_inventee()
 

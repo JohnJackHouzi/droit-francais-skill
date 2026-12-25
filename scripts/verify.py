@@ -131,12 +131,13 @@ def find_article(con, ref, jour):
     """(versions applicables à la date, autres versions connues quand aucune ne l'est)."""
     if re.fullmatch(r"(LEGIARTI|JORFARTI|KALIARTI)\d+", ref):
         return con.execute("select * from articles where id=?", (ref,)).fetchall(), []
-    # L'astérisque fait partie du numéro : « R*194-1 » (décret en Conseil d'État), « *R111-1 ».
-    m = re.match(r"^(.*?)[\s,]+(?:art(?:icle)?\.?\s*)?(\*{0,2}[LRDA]?\.?\s?\*{0,2}\s?\d[\w\-\. ]*)$", ref.strip(), re.I)
+    # L'astérisque fait partie du numéro : « R*194-1 » (décret en Conseil d'État). « LO141 » : loi organique.
+    m = re.match(r"^(.*?)[\s,]+(?:art(?:icle)?\.?\s*)?(\*{0,2}(?:L\.?\s?O|[LRDA])?\.?\s?\*{0,2}\s?\d[\w\-\. ]*)$", ref.strip(), re.I)
     if not m:
         return [], []
     code, num = m.group(1).strip(" ,"), norm_num(m.group(2))
     code = re.sub(r",?\s*art(icle)?\.?$", "", code, flags=re.I).strip()
+    code = re.sub("['\u2018\u2019\u02bc]", "_", code)  # « _ » de LIKE : apostrophe droite ou courbe, dans la référence comme dans la base
     # Le texte nommé d'abord : « Code général des impôts 256 » ne doit pas tomber sur l'article 256 de l'annexe III.
     exact = versions_article(con, code, num)
     if exact:
