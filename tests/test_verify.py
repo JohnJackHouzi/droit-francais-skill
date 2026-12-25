@@ -1,0 +1,149 @@
+"""Garde les réponses de scripts/verify.py (outil verifier_references).
+
+Lancer : python3 -m unittest discover tests
+Petite base construite avec les vrais identifiants, dates, états et Notas de Légifrance, relevés le 25/12/2026.
+La date du jour est figée : le test donne le même résultat après le 01/01/2027.
+"""
+import contextlib
+import datetime
+import io
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+import warnings
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
+import legi_common as lc
+import verify
+
+CGI, CGI3 = ("LEGITEXT000006069577", "Code général des impôts"), ("LEGITEXT000006069574", "Code général des impôts, annexe III")
+LPF = ("LEGITEXT000006069583", "Livre des procédures fiscales")
+CIBS = ("LEGITEXT000044595989", "Code des impositions sur les biens et services")
+TRAVAIL = ("LEGITEXT000006072050", "Code du travail")
+NOTA_283 = ("Conformément à l'article 1 du Décret n° 2026-177 du 11 mars 2026, ces dispositions entrent en vigueur le lendemain "
+            "de la publication dudit décret, soit le 14 mars 2026.\nConformément au 27° de l’article 9, à l'article 15 et à "
+            "l’article 49 de l’ordonnance n° 2025-1247 du 17 décembre 2025, ces dispositions, à l’exception de celles "
+            "mentionnées à la première colonne du tableau de l’article 15, sont abrogées à compter du 1er janvier 2027.")
+
+ARTICLES = [
+    # texte, numéro, identifiant, début, fin, état, Nota, extrait
+    (CGI, "283", "LEGIARTI000051214570", "2026-03-14", None, "ABROGE_DIFF", NOTA_283, "la taxe est acquittée par le preneur."),
+    (CGI, "259 B", "LEGIARTI000023412175", "2011-01-01", "2027-01-01", "ABROGE_DIFF", None, "Prestations de publicité ;"),
+    (CGI, "256", "LEGIARTI000044983615", "2022-01-01", "2027-01-01", "ABROGE_DIFF", None, "Sont soumises à la taxe"),
+    (CGI3, "256", "LEGIARTI000026849599", "2013-01-01", None, "VIGUEUR", None, "annexe"),
+    (LPF, "R*194-1", "LEGIARTI000006316300", "2004-06-01", None, "VIGUEUR", None, "en démontrant son caractère exagéré."),
+    (LPF, "R*57-1", "LEGIARTI000019271343", "2008-08-01", None, "VIGUEUR", None, "dans un délai de trente jours"),
+    (CIBS, "L211-96", "LEGIARTI000053105173", "2026-09-01", "2026-07-29", "MODIFIE_MORT_NE", None, "version mort-née"),
+    (CIBS, "L211-96", "LEGIARTI000054526688", "2027-01-01", None, "VIGUEUR_DIFF", None, "situé en territoire tiers."),
+    (TRAVAIL, "L122-4", "LEGIARTI000006646841", "1974-09-29", "1991-01-20", "MODIFIE", None, "ancienne version"),
+    (TRAVAIL, "L122-4", "LEGIARTI000006646842", "1991-01-20", "2008-05-01", "ABROGE", None, "dernière version"),
+]
+
+
+class Jour(datetime.date):
+    @classmethod
+    def today(cls):
+        return cls(2026, 12, 25)
+
+
+class VerifierReferences(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dossier = tempfile.TemporaryDirectory()
+        cls.legi = os.path.join(cls.dossier.name, "legi.sqlite")
+        con = sqlite3.connect(cls.legi)
+        con.executescript(lc.SCHEMA + lc.INDEXES)
+        for tid, titre in {a[0] for a in ARTICLES}:
+            con.execute("insert into textes(id, cid, base, nature, titre) values (?,?,'legi','CODE',?)", (tid, tid, titre))
+        for (tid, titre), num, aid, debut, fin, etat, nota, contenu in ARTICLES:
+            con.execute("insert into articles(id, base, texte_id, texte_titre, num, num_norm, contenu, nota, date_debut, date_fin, etat) "
+                        "values (?,'legi',?,?,?,?,?,?,?,?,?)",
+                        (aid, tid, titre, num, lc.norm_num(num), contenu, nota, debut, fin, etat))
+        con.commit()
+        con.close()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.dossier.cleanup()
+
+    def setUp(self):
+        warnings.simplefilter("ignore", ResourceWarning)
+
+    def verifier(self, *args):
+        """(sortie, code retour) de la commande, telle que le serveur la lance."""
+        absente = os.path.join(self.dossier.name, "absente.sqlite")
+        sortie = io.StringIO()
+        with mock.patch.multiple(verify, LEGI=self.legi, JURI=absente, EU=absente, date=Jour), \
+                mock.patch.object(sys, "argv", ["verify.py", *args]), contextlib.redirect_stdout(sortie), \
+                self.assertRaises(SystemExit) as fin:
+            verify.main()
+        return sortie.getvalue(), fin.exception.code
+
+    def test_abrogation_a_venir_encore_applicable(self):
+        for ref, aid in (("Code général des impôts 283", "LEGIARTI000051214570"), ("Code général des impôts 259 B", "LEGIARTI000023412175")):
+            with self.subTest(ref):
+                sortie, code = self.verifier(ref)
+                self.assertTrue(sortie.startswith("[OK] Code général des impôts, art. "), sortie)
+                self.assertIn(aid, sortie)
+                self.assertIn("abrogation prévue le 01/01/2027", sortie)
+                self.assertEqual(code, 0)
+
+    def test_abrogation_echue(self):
+        for ref in ("Code général des impôts 283", "Code général des impôts 259 B", "Code général des impôts 256"):
+            for jour in ("2027-01-01", "2027-02-01"):
+                with self.subTest(ref, jour=jour):
+                    sortie, code = self.verifier(ref, "--date", jour)
+                    self.assertIn("[ATTENTION plus en vigueur depuis le 01/01/2027] Code général des impôts, art.", sortie)
+                    self.assertEqual(code, 1)
+
+    def test_asterisque(self):
+        for ref in ("Livre des procédures fiscales R*194-1", "Livre des procédures fiscales, art. R* 194-1",
+                    "Livre des procédures fiscales R.*194-1", "Livre des procédures fiscales R*57-1"):
+            with self.subTest(ref):
+                sortie, code = self.verifier(ref)
+                self.assertTrue(sortie.startswith("[OK] Livre des procédures fiscales, art. R*"), sortie)
+                self.assertEqual(code, 0)
+
+    def test_pas_encore_en_vigueur(self):
+        ref = "Code des impositions sur les biens et services L211-96"
+        sortie, code = self.verifier(ref, "--quote", "situé en territoire tiers")
+        self.assertIn("[ATTENTION entre en vigueur le 01/01/2027]", sortie)
+        self.assertIn("LEGIARTI000054526688", sortie)
+        self.assertIn("citation TROUVÉE", sortie)
+        self.assertNotIn("INTROUVABLE", sortie)
+        self.assertEqual(code, 0)
+        self.assertTrue(self.verifier(ref, "--date", "2027-01-01")[0].startswith("[OK]"))
+
+    def test_reference_inventee(self):
+        for ref in ("Code du travail L9999-99", "Livre des procédures fiscales R*999-1", "Code imaginaire 283"):
+            with self.subTest(ref):
+                sortie, code = self.verifier(ref)
+                self.assertEqual(sortie, f"[INTROUVABLE] {ref} : ne pas citer cette référence\n")
+                self.assertEqual(code, 1)
+
+    def test_article_abroge(self):
+        sortie, code = self.verifier("Code du travail L122-4")
+        self.assertIn("[ATTENTION plus en vigueur depuis le 01/05/2008]", sortie)
+        self.assertIn("LEGIARTI000006646842", sortie)
+        self.assertIn("ne pas citer comme droit en vigueur", sortie)
+        self.assertEqual(code, 1)
+        self.assertTrue(self.verifier("Code du travail L122-4", "--date", "2000-01-01")[0].startswith("[OK]"))
+
+    def test_numero_frequent(self):
+        with mock.patch.object(verify, "NUM_FREQUENT", 0):
+            self.test_abrogation_a_venir_encore_applicable()
+            self.test_abrogation_echue()
+            self.test_pas_encore_en_vigueur()
+            self.test_reference_inventee()
+
+    def test_date_de_la_nota(self):
+        self.assertEqual(verify.date_fin_nota(NOTA_283), "2027-01-01")
+        self.assertIsNone(verify.date_fin_nota("Le 3° est abrogé le 2 mars 2020. Article abrogé à compter du 1er janvier 2027."))
+        self.assertIsNone(verify.date_fin_nota(None))
+
+
+if __name__ == "__main__":
+    unittest.main()

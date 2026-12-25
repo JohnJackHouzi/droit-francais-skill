@@ -19,6 +19,8 @@ ARTICLE_URL = "https://www.legifrance.gouv.fr/codes/article_lc/"
 JURI_URL = {"CETATEXT": "https://www.legifrance.gouv.fr/ceta/id/", "CONSTEXT": "https://www.legifrance.gouv.fr/cons/id/", "CNILTEXT": "https://www.legifrance.gouv.fr/cnil/id/"}
 EN_VIGUEUR = ("VIGUEUR", "VIGUEUR_DIFF", "VIGUEUR_ETEN", "VIGUEUR_NON_ETEN")
 NUM_FREQUENT = 500
+MOIS = ("janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre")
+ABROGATION_NOTA = re.compile(r"abrog\w*\s+(?:à compter du|à partir du|au|le)\s+(\d{1,2})(?:\s?er)?\s+(%s)\s+(\d{4})" % "|".join(MOIS), re.I)
 
 
 def connect(path):
@@ -42,8 +44,48 @@ def norm_num(num):
     return s.replace(" ", "").replace(" ", "").replace(".", "").replace("º", "").replace("°", "")
 
 
+def date_fr(d):
+    return "/".join(reversed(d.split("-")))
+
+
+def date_fin_nota(nota):
+    """Date d'abrogation écrite dans la Nota (la base n'a pas toujours de date de fin). None s'il y en a plusieurs."""
+    dates = {"%s-%02d-%02d" % (a, MOIS.index(m.lower()) + 1, int(j)) for j, m, a in ABROGATION_NOTA.findall(nota or "")}
+    return dates.pop() if len(dates) == 1 else None
+
+
+def statut_article(r, jour):
+    """(statut, précision) d'une version d'article à la date de lecture."""
+    etat = r["etat"] or ""
+    if "MORT_NE" in etat:
+        return "ATTENTION version jamais entrée en vigueur", None
+    if r["date_debut"] is None and etat == "VIGUEUR_DIFF":
+        return "ATTENTION entrée en vigueur différée, date non fixée", "ne s'applique pas encore"
+    if r["date_debut"] and r["date_debut"] > jour:
+        return (f"ATTENTION entre en vigueur le {date_fr(r['date_debut'])}",
+                "ne s'applique pas encore : à citer avec cette date d'entrée en vigueur")
+    fin, source = r["date_fin"], ""
+    if not fin and etat == "ABROGE_DIFF":
+        fin = date_fin_nota(r["nota"])
+        source = " d'après la Nota de l'article, à lire : elle peut prévoir des exceptions"
+    if fin and fin <= jour:
+        return f"ATTENTION plus en vigueur depuis le {date_fr(fin)}", "ne pas citer comme droit en vigueur" + (source and "," + source)
+    if etat == "ABROGE_DIFF":
+        if fin:
+            return "OK", f"en vigueur, abrogation prévue le {date_fr(fin)}{source}"
+        return "ATTENTION abrogation programmée, date absente de la base", "lire la Nota de l'article avant de le citer"
+    if jour == date.today().isoformat() and etat not in EN_VIGUEUR:
+        return "ATTENTION non en vigueur aujourd'hui", None
+    return "OK", None
+
+
 def article_line(r, jour):
-    periode = f"du {r['date_debut']} au {r['date_fin']}" if r["date_fin"] else f"du {r['date_debut']} à ce jour"
+    if r["date_fin"]:
+        periode = f"du {r['date_debut']} au {r['date_fin']}"
+    elif r["date_debut"] and r["date_debut"] > jour:
+        periode = f"à partir du {r['date_debut']}"
+    else:
+        periode = f"du {r['date_debut']} à ce jour"
     lien = {"LEGIARTI": ARTICLE_URL, "JORFARTI": "https://www.legifrance.gouv.fr/loda/article_lc/",
             "KALIARTI": "https://www.legifrance.gouv.fr/conv_coll/article/"}.get(r["id"][:8], "") + r["id"]
     return (f"{r['texte_titre']}, art. {r['num']} (version {periode}, "
@@ -66,19 +108,15 @@ def textes_legi(con, code):
     return list(_textes_legi(con, code))
 
 
-def find_article(con, ref, jour):
-    if re.fullmatch(r"(LEGIARTI|JORFARTI|KALIARTI)\d+", ref):
-        return con.execute("select * from articles where id=?", (ref,)).fetchall()
-    m = re.match(r"^(.*?)[\s,]+(?:art(?:icle)?\.?\s*)?([LRDA]?\.?\s?\d[\w\-\. ]*)$", ref.strip(), re.I)
-    if not m:
-        return []
-    code, num = m.group(1).strip(" ,"), norm_num(m.group(2))
-    code = re.sub(r",?\s*art(icle)?\.?$", "", code, flags=re.I).strip()
-    filtre = ("and base='legi' and texte_titre like ? and date_debut<=? and (date_fin is null or date_fin>?) "
-              "order by date_debut desc")
+def versions_article(con, code, num, suite="", jour=None):
+    """Versions d'un numéro dans les textes dont le titre est `code` (ou commence par `code` si suite vaut « % »)."""
+    filtre, params = "and base='legi' and texte_titre like ? ", [code + suite]
+    if jour:
+        filtre += "and date_debut<=? and (date_fin is null or date_fin>?) "
+        params += [jour, jour]
+    filtre += "order by date_debut desc"
     if con.execute("select count(*) from articles where num_norm=?", (num,)).fetchone()[0] <= NUM_FREQUENT:
-        return con.execute("select * from articles indexed by ix_art_num where num_norm=? " + filtre,
-                           (num, f"{code}%", jour, jour)).fetchall()
+        return con.execute("select * from articles indexed by ix_art_num where num_norm=? " + filtre, (num, *params)).fetchall()
     # Numéro très fréquent (« Code civil 9 ») : passer par les textes et l'index (texte_id, num_norm),
     # sinon des dizaines de milliers d'articles sont lus et le serveur dépasse son délai.
     ids = textes_legi(con, code)
@@ -86,7 +124,38 @@ def find_article(con, ref, jour):
         return []
     return con.execute(
         "select * from articles indexed by ix_art_texte_num where texte_id in (%s) and num_norm=? %s"
-        % (",".join("?" * len(ids)), filtre), (*ids, num, f"{code}%", jour, jour)).fetchall()
+        % (",".join("?" * len(ids)), filtre), (*ids, num, *params)).fetchall()
+
+
+def find_article(con, ref, jour):
+    """(versions applicables à la date, autres versions connues quand aucune ne l'est)."""
+    if re.fullmatch(r"(LEGIARTI|JORFARTI|KALIARTI)\d+", ref):
+        return con.execute("select * from articles where id=?", (ref,)).fetchall(), []
+    # L'astérisque fait partie du numéro : « R*194-1 » (décret en Conseil d'État), « *R111-1 ».
+    m = re.match(r"^(.*?)[\s,]+(?:art(?:icle)?\.?\s*)?(\*{0,2}[LRDA]?\.?\s?\*{0,2}\s?\d[\w\-\. ]*)$", ref.strip(), re.I)
+    if not m:
+        return [], []
+    code, num = m.group(1).strip(" ,"), norm_num(m.group(2))
+    code = re.sub(r",?\s*art(icle)?\.?$", "", code, flags=re.I).strip()
+    # Le texte nommé d'abord : « Code général des impôts 256 » ne doit pas tomber sur l'article 256 de l'annexe III.
+    exact = versions_article(con, code, num)
+    if exact:
+        arts = [r for r in exact if r["date_debut"] and r["date_debut"] <= jour and (not r["date_fin"] or r["date_fin"] > jour)]
+        return arts, [] if arts else exact
+    arts = versions_article(con, code, num, "%", jour)
+    return arts, [] if arts else versions_article(con, code, num, "%")
+
+
+def version_la_plus_proche(versions, jour):
+    """Hors période : la prochaine version à venir, sinon la dernière à avoir été en vigueur."""
+    reelles = [r for r in versions if "MORT_NE" not in (r["etat"] or "")]
+    a_venir = [r for r in reelles if r["date_debut"] and r["date_debut"] > jour]
+    if a_venir:
+        return min(a_venir, key=lambda r: r["date_debut"])
+    passees = [r for r in reelles if r["date_fin"] and r["date_fin"] <= jour]
+    if passees:
+        return max(passees, key=lambda r: r["date_fin"])
+    return next((r for r in reelles if r["date_debut"] is None and r["etat"] == "VIGUEUR_DIFF"), None)
 
 
 def find_decision(con, ref):
@@ -191,14 +260,18 @@ def main():
                     print(f"       citation {'TROUVÉE' if ok else 'ABSENTE'}")
                     echec |= not ok
                 continue
-        arts = find_article(legi, ref, args.date)
+        arts, autres = find_article(legi, ref, args.date)
         decs = [] if arts or juri is None else find_decision(juri, ref)
+        if not arts and not decs:
+            proche = version_la_plus_proche(autres, args.date)
+            arts = [proche] if proche else []
         if arts:
             r = arts[0]
-            statut = "OK"
-            if args.date == date.today().isoformat() and r["etat"] not in EN_VIGUEUR:
-                statut = "ATTENTION non en vigueur aujourd'hui"
+            statut, precision = statut_article(r, args.date)
             print(f"[{statut}] {article_line(r, args.date)}")
+            if precision:
+                print(f"       {precision}")
+            echec |= "plus en vigueur" in statut
             if len(arts) > 1:
                 print(f"       {len(arts)} articles correspondent, vérifier le texte visé : {', '.join(a['texte_titre'] for a in arts[:4])}")
             if quote is not None:
