@@ -24,6 +24,16 @@ LPF = ("LEGITEXT000006069583", "Livre des procédures fiscales")
 CIBS = ("LEGITEXT000044595989", "Code des impositions sur les biens et services")
 TRAVAIL = ("LEGITEXT000006072050", "Code du travail")
 ELECTORAL, URBANISME = ("LEGITEXT000006070239", "Code électoral"), ("LEGITEXT000006074075", "Code de l'urbanisme")
+# Lois et décrets : (texte d'origine, titre), puis leur numéro dans LOIS.
+LOI78 = ("JORFTEXT000000886460", "Loi n° 78-17 du 6 janvier 1978 relative à l'informatique, aux fichiers et aux libertés")
+LOI89 = ("JORFTEXT000000509310", "Loi n° 89-462 du 6 juillet 1989 tendant à améliorer les rapports locatifs et portant modification de la loi n° 86-1290 du 23 décembre 1986")
+CONSTITUTION = ("JORFTEXT000000571356", "Constitution du 4 octobre 1958")
+LOIS = [
+    # texte, identifiant consolidé, nature, numéro
+    (LOI78, "LEGITEXT000006068624", "LOI", "78-17"),
+    (LOI89, "LEGITEXT000006069108", "LOI", "89-462"),
+    (CONSTITUTION, "LEGITEXT000006071194", "CONSTITUTION", None),
+]
 NOTA_283 = ("Conformément à l'article 1 du Décret n° 2026-177 du 11 mars 2026, ces dispositions entrent en vigueur le lendemain "
             "de la publication dudit décret, soit le 14 mars 2026.\nConformément au 27° de l’article 9, à l'article 15 et à "
             "l’article 49 de l’ordonnance n° 2025-1247 du 17 décembre 2025, ces dispositions, à l’exception de celles "
@@ -42,6 +52,9 @@ ARTICLES = [
     (TRAVAIL, "L122-4", "LEGIARTI000006646841", "1974-09-29", "1991-01-20", "MODIFIE", None, "ancienne version"),
     (TRAVAIL, "L122-4", "LEGIARTI000006646842", "1991-01-20", "2008-05-01", "ABROGE", None, "dernière version"),
     (ELECTORAL, "LO141", "LEGIARTI000052081098", "2026-01-01", None, "VIGUEUR", None, "mandat"),
+    (LOI78, "8", "LEGIARTI000054142440", "2026-05-28", "2029-01-01", "ABROGE_DIFF", None, "La Commission nationale de l'informatique et des libertés"),
+    (LOI89, "25-8", "LEGIARTI000047900072", "2023-07-29", None, "VIGUEUR", None, "logements meublés"),
+    (CONSTITUTION, "8", "LEGIARTI000006527467", "1958-10-05", None, "VIGUEUR", None, "Le Président de la République nomme le Premier ministre."),
     (URBANISME, "L111-1", "LEGIARTI000031210169", "2016-01-01", None, "VIGUEUR", None, "règlement national d'urbanisme"),
 ]
 
@@ -52,19 +65,26 @@ class Jour(datetime.date):
         return cls(2026, 12, 25)
 
 
-class VerifierReferences(unittest.TestCase):
+class BaseEssai(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.dossier = tempfile.TemporaryDirectory()
         cls.legi = os.path.join(cls.dossier.name, "legi.sqlite")
         con = sqlite3.connect(cls.legi)
         con.executescript(lc.SCHEMA + lc.INDEXES)
-        for tid, titre in {a[0] for a in ARTICLES}:
-            con.execute("insert into textes(id, cid, base, nature, titre) values (?,?,'legi','CODE',?)", (tid, tid, titre))
+        lois = {t for t, _, _, _ in LOIS}
+        natures = {t[0]: nature for t, _, nature, _ in LOIS}
+        for tid, titre in {a[0] for a in ARTICLES} - lois:
+            con.execute("insert into textes(id, cid, base, nature, titre, titrefull, etat) values (?,?,'legi','CODE',?,?,'VIGUEUR')", (tid, tid, titre, titre))
+        for (cid, titre), consolide, nature, num in LOIS:
+            for tid, base, etat in ((consolide, "legi", "VIGUEUR"), (cid, "jorf", None)):
+                con.execute("insert into textes(id, cid, base, nature, titre, titrefull, num, etat) values (?,?,?,?,?,?,?,?)",
+                            (tid, cid, base, nature, titre, titre, num, etat))
         for (tid, titre), num, aid, debut, fin, etat, nota, contenu in ARTICLES:
-            con.execute("insert into articles(id, base, texte_id, texte_titre, num, num_norm, contenu, nota, date_debut, date_fin, etat) "
-                        "values (?,'legi',?,?,?,?,?,?,?,?,?)",
-                        (aid, tid, titre, num, lc.norm_num(num), contenu, nota, debut, fin, etat))
+            con.execute("insert into articles(id, base, texte_id, texte_titre, texte_nature, num, num_norm, contenu, nota, date_debut, date_fin, etat) "
+                        "values (?,'legi',?,?,?,?,?,?,?,?,?,?)",
+                        (aid, tid, titre, natures.get(tid, "CODE"), num, lc.norm_num(num), contenu, nota, debut, fin, etat))
+        lc.finalize(con)
         con.commit()
         con.close()
 
@@ -75,6 +95,8 @@ class VerifierReferences(unittest.TestCase):
     def setUp(self):
         warnings.simplefilter("ignore", ResourceWarning)
 
+
+class VerifierReferences(BaseEssai):
     def verifier(self, *args):
         """(sortie, code retour) de la commande, telle que le serveur la lance."""
         absente = os.path.join(self.dossier.name, "absente.sqlite")
@@ -152,12 +174,39 @@ class VerifierReferences(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue(self.verifier("Code du travail L122-4", "--date", "2000-01-01")[0].startswith("[OK]"))
 
+    def test_article_de_loi(self):
+        for ref in ("Loi n° 78-17 du 6 janvier 1978, article 8", "Loi n° 78-17 du 6 janvier 1978 article 8", "Loi 78-17, art. 8",
+                    "article 8 de la loi n° 78-17 du 6 janvier 1978", "LOI n°78-17 du 6 janvier 1978 relative à l\u2019informatique, aux fichiers et aux libertés, article 8"):
+            with self.subTest(ref):
+                sortie, code = self.verifier(ref)
+                self.assertTrue(sortie.startswith("[OK] Loi n° 78-17 du 6 janvier 1978"), sortie)
+                self.assertIn("https://www.legifrance.gouv.fr/loda/article_lc/LEGIARTI000054142440", sortie)
+                self.assertEqual(code, 0)
+        for ref in ("Loi n° 89-462 du 6 juillet 1989 article 25-8", "Loi 89-462, article 25-8", "l'article 25-8 de la loi n° 89-462"):
+            with self.subTest(ref):
+                self.assertIn("LEGIARTI000047900072", self.verifier(ref)[0])
+        self.assertTrue(self.verifier("Constitution, article 8")[0].startswith("[OK] Constitution du 4 octobre 1958"))
+
+    def test_article_de_loi_invente(self):
+        for ref in ("Loi n° 2099-1234 du 5 mars 2099, article 8", "Loi n° 78-17 du 12 mars 2004, article 8", "Décret n° 78-17, article 8",
+                    "Loi n° 78-17 du 6 janvier 1978, article 999", "article 999 de la loi n° 78-17", "Loi, article 8"):
+            with self.subTest(ref):
+                self.assertEqual(self.verifier(ref), (f"[INTROUVABLE] {ref} : ne pas citer cette référence\n", 1))
+
+    def test_article_avant_le_texte(self):
+        for ref, aid in (("article 283 du Code général des impôts", "LEGIARTI000051214570"), ("l'article L111-1 du code de l'urbanisme", "LEGIARTI000031210169"),
+                         ("article R*194-1 du Livre des procédures fiscales", "LEGIARTI000006316300")):
+            with self.subTest(ref):
+                self.assertIn(aid, self.verifier(ref)[0])
+
     def test_numero_frequent(self):
         with mock.patch.object(verify, "NUM_FREQUENT", 0):
             self.test_abrogation_a_venir_encore_applicable()
             self.test_abrogation_echue()
             self.test_article_de_loi_organique()
             self.test_apostrophe_courbe()
+            self.test_article_de_loi()
+            self.test_article_de_loi_invente()
             self.test_pas_encore_en_vigueur()
             self.test_reference_inventee()
 

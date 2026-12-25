@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sqlite3
+import unicodedata
 import xml.etree.ElementTree as ET
 
 DATA_DIR = os.path.expanduser(os.environ.get("DROIT_DATA", "~/droit-francais-data"))
@@ -168,6 +169,65 @@ def norm_num(num):
     s = s.replace(" ", "").replace(" ", "").replace(".", "")
     s = s.replace("º", "").replace("°", "")
     return s
+
+
+NUM_TEXTE = re.compile(r"(?<![\w-])(\d{2,4}-\d{1,5})(?![\w-])")
+MOTS_NEUTRES = {"n", "no", "numero", "de", "du", "des", "d", "la", "le", "les", "l", "et", "a", "au", "aux", "en"}
+TEXTES_LUS = 3000
+
+
+def mots_titre(s):
+    """Mots utiles d'un titre, sans accents ni « n° » : « Loi 78-17 » et « LOI n° 78-17 » donnent loi, 78, 17."""
+    s = unicodedata.normalize("NFKD", re.sub("[\u00b0\u00ba]", " ", s or "").lower())
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    mots = re.findall(r"[a-z0-9]+", s)
+    return ["1" if m == "1er" else m for m in mots if m not in MOTS_NEUTRES]
+
+
+def textes_par_titre(con, nom, bases, strict=False):
+    """Lois, décrets, arrêtés... dont le titre correspond à `nom`, sans parcourir la table (tout le Journal officiel y est).
+
+    Par le numéro du texte quand le nom en contient un, sinon par l'index plein texte des titres. Les titres qui
+    commencent par `nom` passent avant ceux qui en contiennent les mots. strict : seulement un texte clairement désigné
+    (début du titre, ou bon numéro et même nature), pour contrôler une référence."""
+    nom = re.sub("[\u00b0\u00ba]", " ", re.sub("[\u2010\u2011\u2012\u2013]", "-", nom))
+    mots = mots_titre(nom)
+    if not mots:
+        return []
+    filtre = "+base IN (%s)" % ",".join("?" * len(bases))
+
+    def contient(titre):
+        # Hors contrôle strict, un mot long peut être écourté : « loi informatique et liberté ».
+        return all(m in titre or (not strict and len(m) > 4 and any(t.startswith(m) for t in titre)) for m in mots)
+
+    def garder(rows):
+        debut, reste = [], []
+        for r in rows:
+            titre = mots_titre(r["titrefull"] or r["titre"])
+            if titre[:len(mots)] == mots:
+                debut.append(r)
+            elif contient(titre) and (not strict or titre[0] == mots[0]):
+                reste.append(r)
+        return sorted(debut or reste, key=lambda r: (r["base"] != "legi", not (r["etat"] or "").startswith("VIGUEUR"),
+                                                     len(r["titrefull"] or r["titre"] or "")))
+
+    m = NUM_TEXTE.search(nom)
+    if m:
+        rows = con.execute("SELECT * FROM textes WHERE num = ? AND " + filtre, (m.group(1), *bases)).fetchall()
+        rows = rows if nom.strip() == m.group(1) else garder(rows)
+        if rows or strict:
+            return rows
+    termes = re.findall(r"\w+", nom)
+    essais = ['^"%s"' % " ".join(termes)]
+    if not strict:
+        essais.append(" AND ".join('"%s"%s' % (t, "*" if len(t) > 4 else "") for t in mots))
+    for essai in essais:
+        rows = garder(con.execute(
+            "SELECT * FROM textes WHERE rowid IN (SELECT rowid FROM textes_fts WHERE textes_fts MATCH ? LIMIT %d) AND " % TEXTES_LUS
+            + filtre, ("{titre titrefull} : " + essai, *bases)).fetchall())
+        if rows:
+            return rows
+    return []
 
 
 def clean_date(value):

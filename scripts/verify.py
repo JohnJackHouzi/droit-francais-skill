@@ -8,6 +8,7 @@ import unicodedata
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from juri_common import norm_numero
 import eu_common as ec
+import legi_common as lc
 from datetime import date
 
 DATA_DIR = os.path.expanduser(os.environ.get("DROIT_DATA", "~/droit-francais-data"))
@@ -19,6 +20,10 @@ ARTICLE_URL = "https://www.legifrance.gouv.fr/codes/article_lc/"
 JURI_URL = {"CETATEXT": "https://www.legifrance.gouv.fr/ceta/id/", "CONSTEXT": "https://www.legifrance.gouv.fr/cons/id/", "CNILTEXT": "https://www.legifrance.gouv.fr/cnil/id/"}
 EN_VIGUEUR = ("VIGUEUR", "VIGUEUR_DIFF", "VIGUEUR_ETEN", "VIGUEUR_NON_ETEN")
 NUM_FREQUENT = 500
+TEXTES_AMBIGUS = 20
+NATURES = {"code", "loi", "organique", "constitutionnelle", "ordonnance", "decret", "arrete", "decision", "circulaire"}
+# L'astérisque fait partie du numéro : « R*194-1 » (décret en Conseil d'État). « LO141 » : loi organique.
+NUM_ARTICLE = r"\*{0,2}(?:L\.?\s?O|[LRDA])?\.?\s?\*{0,2}\s?\d[\w\-\. ]*"
 MOIS = ("janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre")
 ABROGATION_NOTA = re.compile(r"abrog\w*\s+(?:à compter du|à partir du|au|le)\s+(\d{1,2})(?:\s?er)?\s+(%s)\s+(\d{4})" % "|".join(MOIS), re.I)
 
@@ -86,26 +91,18 @@ def article_line(r, jour):
         periode = f"à partir du {r['date_debut']}"
     else:
         periode = f"du {r['date_debut']} à ce jour"
-    lien = {"LEGIARTI": ARTICLE_URL, "JORFARTI": "https://www.legifrance.gouv.fr/loda/article_lc/",
+    legi = ARTICLE_URL if (r["texte_nature"] or "CODE").upper() == "CODE" else "https://www.legifrance.gouv.fr/loda/article_lc/"
+    lien = {"LEGIARTI": legi, "JORFARTI": "https://www.legifrance.gouv.fr/loda/article_lc/",
             "KALIARTI": "https://www.legifrance.gouv.fr/conv_coll/article/"}.get(r["id"][:8], "") + r["id"]
     return (f"{r['texte_titre']}, art. {r['num']} (version {periode}, "
             f"{r['etat']}) [{r['id']}] {lien}").strip()
 
 
 @functools.lru_cache(maxsize=64)
-def _textes_legi(con, code):
-    # Les codes d'abord (une centaine de lignes indexées) ; sinon les 150 000 textes legi, par l'index (base, nature).
-    for nature in ("and nature='CODE'", ""):
-        ids = [r[0] for r in con.execute(
-            "select distinct coalesce(cid, id) from textes indexed by ix_txt_nature where base='legi' %s and titre like ?"
-            % nature, (f"{code}%",))]
-        if ids:
-            return tuple(ids)
-    return ()
-
-
-def textes_legi(con, code):
-    return list(_textes_legi(con, code))
+def codes_legi(con, code):
+    return [r[0] for r in con.execute(
+        "select distinct coalesce(cid, id) from textes indexed by ix_txt_nature where base='legi' and nature='CODE' and titre like ?",
+        (f"{code}%",))]
 
 
 def versions_article(con, code, num, suite="", jour=None):
@@ -117,9 +114,9 @@ def versions_article(con, code, num, suite="", jour=None):
     filtre += "order by date_debut desc"
     if con.execute("select count(*) from articles where num_norm=?", (num,)).fetchone()[0] <= NUM_FREQUENT:
         return con.execute("select * from articles indexed by ix_art_num where num_norm=? " + filtre, (num, *params)).fetchall()
-    # Numéro très fréquent (« Code civil 9 ») : passer par les textes et l'index (texte_id, num_norm),
+    # Numéro très fréquent (« Code civil 9 ») : passer par les codes et l'index (texte_id, num_norm),
     # sinon des dizaines de milliers d'articles sont lus et le serveur dépasse son délai.
-    ids = textes_legi(con, code)
+    ids = codes_legi(con, code)
     if not ids:
         return []
     return con.execute(
@@ -127,24 +124,43 @@ def versions_article(con, code, num, suite="", jour=None):
         % (",".join("?" * len(ids)), filtre), (*ids, num, *params)).fetchall()
 
 
+def versions_par_texte(con, nom, num):
+    """Versions d'un numéro dans la loi, le décret... que `nom` désigne. Rien si le nom est trop vague pour le savoir."""
+    ids = list({r["cid"] or r["id"] for r in lc.textes_par_titre(con, nom, ("legi",), strict=True)})
+    if not ids or len(ids) > TEXTES_AMBIGUS:
+        return []
+    return con.execute("select * from articles indexed by ix_art_texte_num where texte_id in (%s) and num_norm=? and +base='legi' "
+                       "order by date_debut desc" % ",".join("?" * len(ids)), (*ids, num)).fetchall()
+
+
+def texte_puis_article(ref):
+    """« article 8 de la loi n° 78-17 » devient « loi n° 78-17, article 8 », la forme lue par la suite."""
+    m = re.match(r"^(?:l['\u2019]\s?)?art(?:icle)?\.?\s*(%s?)\s+(?:du|de la|des|de l['\u2019]|d['\u2019])\s*(.+)$" % NUM_ARTICLE, ref.strip(), re.I)
+    return f"{m.group(2)}, article {m.group(1)}" if m else ref
+
+
 def find_article(con, ref, jour):
     """(versions applicables à la date, autres versions connues quand aucune ne l'est)."""
     if re.fullmatch(r"(LEGIARTI|JORFARTI|KALIARTI)\d+", ref):
         return con.execute("select * from articles where id=?", (ref,)).fetchall(), []
-    # L'astérisque fait partie du numéro : « R*194-1 » (décret en Conseil d'État). « LO141 » : loi organique.
-    m = re.match(r"^(.*?)[\s,]+(?:art(?:icle)?\.?\s*)?(\*{0,2}(?:L\.?\s?O|[LRDA])?\.?\s?\*{0,2}\s?\d[\w\-\. ]*)$", ref.strip(), re.I)
+    # « article » écrit en toutes lettres sépare le texte du numéro ; sinon, le premier numéro qui suit le nom.
+    m = (re.match(r"^(.+)[\s,]+art(?:icle)?\.?\s*(%s)$" % NUM_ARTICLE, ref.strip(), re.I)
+         or re.match(r"^(.*?)[\s,]+(%s)$" % NUM_ARTICLE, ref.strip(), re.I))
     if not m:
         return [], []
-    code, num = m.group(1).strip(" ,"), norm_num(m.group(2))
-    code = re.sub(r",?\s*art(icle)?\.?$", "", code, flags=re.I).strip()
-    code = re.sub("['\u2018\u2019\u02bc]", "_", code)  # « _ » de LIKE : apostrophe droite ou courbe, dans la référence comme dans la base
+    nom, num = m.group(1).strip(" ,"), norm_num(m.group(2))
+    if set(lc.mots_titre(nom)) <= NATURES:  # « Loi, article 8 » : laquelle ?
+        return [], []
+    code = re.sub("['\u2018\u2019\u02bc]", "_", nom)  # « _ » de LIKE : apostrophe droite ou courbe, dans la référence comme dans la base
     # Le texte nommé d'abord : « Code général des impôts 256 » ne doit pas tomber sur l'article 256 de l'annexe III.
-    exact = versions_article(con, code, num)
-    if exact:
-        arts = [r for r in exact if r["date_debut"] and r["date_debut"] <= jour and (not r["date_fin"] or r["date_fin"] > jour)]
-        return arts, [] if arts else exact
-    arts = versions_article(con, code, num, "%", jour)
-    return arts, [] if arts else versions_article(con, code, num, "%")
+    versions = versions_article(con, code, num)
+    if not versions:
+        arts = versions_article(con, code, num, "%", jour)
+        if arts:
+            return arts, []
+        versions = versions_article(con, code, num, "%") or versions_par_texte(con, nom, num)
+    arts = [r for r in versions if r["date_debut"] and r["date_debut"] <= jour and (not r["date_fin"] or r["date_fin"] > jour)]
+    return arts, [] if arts else versions
 
 
 def version_la_plus_proche(versions, jour):
@@ -244,10 +260,11 @@ def main():
     echec = False
     for i, ref in enumerate(args.refs):
         quote = (args.quote[i] if i < len(args.quote) else None) or None
+        citee, ref = ref, texte_puis_article(ref)
         if eu is not None:
             d, p, num = find_eu(eu, ref)
             if d == "absent" or (d is not None and num and p is None):
-                print(f"[INTROUVABLE] {ref} : absent de la base UE, ne pas citer cette référence")
+                print(f"[INTROUVABLE] {citee} : absent de la base UE, ne pas citer cette référence")
                 echec = True
                 continue
             if d is not None:
@@ -287,7 +304,7 @@ def main():
                 print(f"       citation {'TROUVÉE' if ok else 'ABSENTE'} dans la décision")
                 echec |= not ok
         else:
-            print(f"[INTROUVABLE] {ref} : ne pas citer cette référence")
+            print(f"[INTROUVABLE] {citee} : ne pas citer cette référence")
             echec = True
     sys.exit(1 if echec else 0)
 

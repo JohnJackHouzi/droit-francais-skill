@@ -139,12 +139,7 @@ def resolve_textes(con, name, bases=("legi",), strict_code=False):
         return [("texte", r) for r in (vig or pool)]
     if strict_code:
         return []
-    like = "%" + f.replace(" ", "%") + "%"
-    rows = con.execute(
-        "SELECT * FROM textes WHERE base IN (%s) AND (lower(titrefull) LIKE ? OR lower(titre) LIKE ? OR num = ?) "
-        "ORDER BY base='legi' DESC, etat LIKE 'VIGUEUR%%' DESC, date_texte DESC LIMIT 25"
-        % ",".join("?" * len(bases)), (*bases, like, like, raw)).fetchall()
-    return [("texte", r) for r in rows]
+    return [("texte", r) for r in lc.textes_par_titre(con, raw, bases)[:25]]
 
 
 def texte_ids(entries):
