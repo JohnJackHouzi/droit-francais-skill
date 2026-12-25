@@ -58,6 +58,8 @@ class Textes(tv.BaseEssai):
         for ref in ("Loi n° 78-17 du 6 janvier 1978, article 8", "Loi n° 2099-1234, article 8", "Loi 8", "Constitution, article 8", "Code civil 8"):
             with mock.patch.object(verify, "NUM_FREQUENT", 0):
                 verify.find_article(self.con, ref, "2026-12-25")
+        for ref in ("Loi n° 78-17 du 6 janvier 1978", "Loi n° 2099-1234", "Loi du 6 juillet 1989", "Code général des impôts", "Constitution", "LEGITEXT000006068624"):
+            verify.textes_cites(self.con, ref)
         self.con.set_trace_callback(None)
         lectures = {q for q in requetes if re.match(r"\s*select", q, re.I) and not q.lstrip().startswith("--")}
         self.assertGreater(len(lectures), 5)

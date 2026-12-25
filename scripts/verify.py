@@ -9,6 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from juri_common import norm_numero
 import eu_common as ec
 import legi_common as lc
+from search_legi import link_texte
 from datetime import date
 
 DATA_DIR = os.path.expanduser(os.environ.get("DROIT_DATA", "~/droit-francais-data"))
@@ -84,17 +85,35 @@ def statut_article(r, jour):
     return "OK", None
 
 
-def article_line(r, jour):
+def statut_texte(r, jour):
+    """(statut, précision) d'un texte entier. Un texte abrogé « en différé » sans date garde des articles applicables."""
+    if r["base"] == "jorf":
+        return "OK", "texte publié au Journal officiel : la base ne dit pas s'il est encore en vigueur"
+    if r["etat"] == "ABROGE_DIFF" and not r["date_fin"]:
+        return "ATTENTION abrogation partielle ou programmée", "des articles peuvent rester applicables : contrôler l'article visé"
+    return statut_article(r, jour)
+
+
+def periode(r, jour):
+    if not r["date_debut"]:
+        return f"jusqu'au {r['date_fin']}" if r["date_fin"] else "date de début non précisée"
     if r["date_fin"]:
-        periode = f"du {r['date_debut']} au {r['date_fin']}"
-    elif r["date_debut"] and r["date_debut"] > jour:
-        periode = f"à partir du {r['date_debut']}"
-    else:
-        periode = f"du {r['date_debut']} à ce jour"
+        return f"du {r['date_debut']} au {r['date_fin']}"
+    if r["date_debut"] and r["date_debut"] > jour:
+        return f"à partir du {r['date_debut']}"
+    return f"du {r['date_debut']} à ce jour"
+
+
+def texte_line(r, jour):
+    detail = f"{periode(r, jour)}, {r['etat']}" if r["base"] != "jorf" else f"publié le {date_fr(r['date_publi'])}" if r["date_publi"] else "Journal officiel"
+    return f"{r['titrefull'] or r['titre']} ({detail}) [{r['id']}] {link_texte(r['id'], r['base'], r['nature'])}"
+
+
+def article_line(r, jour):
     legi = ARTICLE_URL if (r["texte_nature"] or "CODE").upper() == "CODE" else "https://www.legifrance.gouv.fr/loda/article_lc/"
     lien = {"LEGIARTI": legi, "JORFARTI": "https://www.legifrance.gouv.fr/loda/article_lc/",
             "KALIARTI": "https://www.legifrance.gouv.fr/conv_coll/article/"}.get(r["id"][:8], "") + r["id"]
-    return (f"{r['texte_titre']}, art. {r['num']} (version {periode}, "
+    return (f"{r['texte_titre']}, art. {r['num']} (version {periode(r, jour)}, "
             f"{r['etat']}) [{r['id']}] {lien}").strip()
 
 
@@ -161,6 +180,26 @@ def find_article(con, ref, jour):
         versions = versions_article(con, code, num, "%") or versions_par_texte(con, nom, num)
     arts = [r for r in versions if r["date_debut"] and r["date_debut"] <= jour and (not r["date_fin"] or r["date_fin"] > jour)]
     return arts, [] if arts else versions
+
+
+def textes_cites(con, ref):
+    """Textes que `ref` désigne en entier (« Loi n° 78-17 du 6 janvier 1978 », « Code civil ») : une ligne par texte."""
+    ref = ref.strip()
+    if re.fullmatch(r"(?:LEGI|JORF|KALI)TEXT\d{12}", ref):
+        return con.execute("select * from textes where id=?", (ref,)).fetchall()
+    mots = lc.mots_titre(ref)
+    # Un numéro final qui n'est ni l'année ni le numéro du texte vise un article, déjà cherché : ne pas répondre « OK » pour le texte.
+    dernier = re.search(r"[\s,]((?:L\.?\s?O|[LRDA])?\.?\s?\d[\w\-.]*)$", ref, re.I)
+    if set(mots) <= NATURES or dernier and not re.fullmatch(r"\d{4}", dernier.group(1)) and dernier.group(1) != lc.numero_propre(ref)[0]:
+        return []
+    rows = [(lc.mots_titre(r["titrefull"] or r["titre"]), r) for r in lc.textes_par_titre(con, ref, ("legi", "jorf"), strict=True)]
+    if re.search(r"\bart(?:icle)?\b", ref, re.I):  # « article » ne passe que s'il est dans le titre, à la même place
+        rows = [(titre, r) for titre, r in rows if titre[:len(mots)] == mots]
+    rows = [(titre, r) for titre, r in rows if titre == mots] or rows
+    textes = {}
+    for titre, r in rows:  # version consolidée, publication au Journal officiel et rectificatifs : un seul texte
+        textes.setdefault((titre[0], r["num"]) if r["num"] else r["cid"] or r["id"], r)
+    return list(textes.values())
 
 
 def version_la_plus_proche(versions, jour):
@@ -283,6 +322,7 @@ def main():
         if not arts and not decs:
             proche = version_la_plus_proche(autres, args.date)
             arts = [proche] if proche else []
+        textes = [] if arts or decs else textes_cites(legi, ref)
         if arts:
             r = arts[0]
             statut, precision = statut_article(r, args.date)
@@ -296,6 +336,22 @@ def main():
                 ok = check_quote(r["contenu"], quote)
                 print(f"       citation {'TROUVÉE' if ok else 'ABSENTE'} dans l'article")
                 echec |= not ok
+        elif textes:
+            if len(textes) > 1:
+                print(f"[ATTENTION {len(textes)} textes correspondent] {citee} : préciser le numéro ou le titre")
+                for r in textes[:4]:
+                    print(f"       {texte_line(r, args.date)}")
+                echec = True
+                continue
+            r = textes[0]
+            statut, precision = statut_texte(r, args.date)
+            print(f"[{statut}] {texte_line(r, args.date)}")
+            if precision:
+                print(f"       {precision}")
+            echec |= "plus en vigueur" in statut
+            if quote is not None:
+                print("       citation NON CONTRÔLÉE : préciser l'article d'où elle vient")
+                echec = True
         elif decs:
             r = decs[0]
             print(f"[OK] {decision_line(r)}")

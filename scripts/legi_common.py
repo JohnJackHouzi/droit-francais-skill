@@ -172,7 +172,10 @@ def norm_num(num):
 
 
 NUM_TEXTE = re.compile(r"(?<![\w-])(\d{2,4}-\d{1,5})(?![\w-])")
-MOTS_NEUTRES = {"n", "no", "numero", "de", "du", "des", "d", "la", "le", "les", "l", "et", "a", "au", "aux", "en"}
+DATE_TEXTE = re.compile(r"\b(?:1er|\d{1,2})\s+[^\W\d]{3,9}\s+\d{4}\b", re.I)
+# Mots sans poids dans un titre, et formules ajoutées en citant (« loi n° 78-17 modifiée, dite Informatique et libertés »).
+MOTS_NEUTRES = set("n no numero de du des d la le les l et a au aux en sur relatif relative relatifs relatives portant dit dite "
+                   "modifie modifiee precite precitee susvise susvisee".split())
 TEXTES_LUS = 3000
 
 
@@ -184,47 +187,62 @@ def mots_titre(s):
     return ["1" if m == "1er" else m for m in mots if m not in MOTS_NEUTRES]
 
 
+def numero_propre(nom):
+    """(numéro du texte lui-même, nom sans ce numéro). « Loi du 6 juillet 1989 modifiant la loi n° 86-1290 » n'en porte pas."""
+    nom = re.sub("[\u00b0\u00ba]", " ", re.sub("[\u2010\u2011\u2012\u2013]", "-", nom or ""))
+    m = NUM_TEXTE.search(nom)
+    if not m or re.search(r"\d", nom[:m.start()]):
+        return None, nom
+    return m.group(1), nom[:m.start()] + " " + nom[m.end():]
+
+
 def textes_par_titre(con, nom, bases, strict=False):
     """Lois, décrets, arrêtés... dont le titre correspond à `nom`, sans parcourir la table (tout le Journal officiel y est).
 
-    Par le numéro du texte quand le nom en contient un, sinon par l'index plein texte des titres. Les titres qui
-    commencent par `nom` passent avant ceux qui en contiennent les mots. strict : seulement un texte clairement désigné
-    (début du titre, ou bon numéro et même nature), pour contrôler une référence."""
-    nom = re.sub("[\u00b0\u00ba]", " ", re.sub("[\u2010\u2011\u2012\u2013]", "-", nom))
-    mots = mots_titre(nom)
-    if not mots:
+    Par le numéro du texte quand le nom en porte un, sinon par l'index plein texte des titres. Les titres qui
+    commencent par `nom` passent avant ceux qui en contiennent les mots. strict, pour contrôler une référence :
+    seulement un texte de même nature, avec ce numéro ou cette date, et dont le titre contient tous les mots du nom."""
+    num, court = numero_propre(nom)
+    mots, mots_courts = mots_titre(nom), mots_titre(court)
+    if not mots or (strict and not mots_courts):
         return []
     filtre = "+base IN (%s)" % ",".join("?" * len(bases))
+    date = DATE_TEXTE.search(court)
+    if date and re.search(r"\d", court[:date.start()]):
+        date = None
+    tete = mots_courts[:1] if num else mots_titre(court[:date.end()]) if date else mots_courts
 
-    def contient(titre):
-        # Hors contrôle strict, un mot long peut être écourté : « loi informatique et liberté ».
-        return all(m in titre or (not strict and len(m) > 4 and any(t.startswith(m) for t in titre)) for m in mots)
+    def rang(r):
+        titre = r["titrefull"] or r["titre"]
+        entier, sans_num = mots_titre(titre), mots_titre(numero_propre(titre)[1])
+        if strict:
+            return 0 if sans_num[:len(tete)] == tete and set(mots_courts) <= set(sans_num) else None
+        if entier[:len(mots)] == mots or (not num and sans_num[:len(mots)] == mots):
+            return 0
+        # Un mot long peut être écourté : « loi informatique et liberté ».
+        return 1 if all(m in entier or (len(m) > 4 and any(t.startswith(m) for t in entier)) for m in mots) else None
 
     def garder(rows):
-        debut, reste = [], []
-        for r in rows:
-            titre = mots_titre(r["titrefull"] or r["titre"])
-            if titre[:len(mots)] == mots:
-                debut.append(r)
-            elif contient(titre) and (not strict or titre[0] == mots[0]):
-                reste.append(r)
-        return sorted(debut or reste, key=lambda r: (r["base"] != "legi", not (r["etat"] or "").startswith("VIGUEUR"),
-                                                     len(r["titrefull"] or r["titre"] or "")))
+        rangs = [(rang(r), r) for r in rows]
+        meilleur = min((n for n, _ in rangs if n is not None), default=None)
+        return sorted((r for n, r in rangs if n is not None and n == meilleur),
+                      key=lambda r: (r["base"] != "legi", not (r["etat"] or "").startswith("VIGUEUR"), len(r["titrefull"] or r["titre"] or "")))
 
-    m = NUM_TEXTE.search(nom)
-    if m:
-        rows = con.execute("SELECT * FROM textes WHERE num = ? AND " + filtre, (m.group(1), *bases)).fetchall()
-        rows = rows if nom.strip() == m.group(1) else garder(rows)
+    if num:
+        rows = con.execute("SELECT * FROM textes WHERE num = ? AND " + filtre, (num, *bases)).fetchall()
+        rows = garder(rows) if mots_courts else rows
         if rows or strict:
             return rows
-    termes = re.findall(r"\w+", nom)
-    essais = ['^"%s"' % " ".join(termes)]
+    if strict and date:
+        essais = ['^"%s" AND "%s"' % (tete[0], date.group(0))]
+    else:
+        essais = ['^"%s"' % " ".join(re.findall(r"\w+", re.sub(r"^(?:l[ae]s?\s|l['\u2019])\s*", "", court if strict else nom.strip(), flags=re.I)))]
     if not strict:
         essais.append(" AND ".join('"%s"%s' % (t, "*" if len(t) > 4 else "") for t in mots))
     for essai in essais:
         rows = garder(con.execute(
             "SELECT * FROM textes WHERE rowid IN (SELECT rowid FROM textes_fts WHERE textes_fts MATCH ? LIMIT %d) AND " % TEXTES_LUS
-            + filtre, ("{titre titrefull} : " + essai, *bases)).fetchall())
+            + filtre, ("{titre titrefull} : (%s)" % essai, *bases)).fetchall())
         if rows:
             return rows
     return []

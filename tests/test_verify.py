@@ -34,6 +34,21 @@ LOIS = [
     (LOI89, "LEGITEXT000006069108", "LOI", "89-462"),
     (CONSTITUTION, "LEGITEXT000006071194", "CONSTITUTION", None),
 ]
+# Textes sans article dans la base d'essai : identifiant, texte d'origine, base, nature, titre, numéro, état, début, fin, nota.
+RELATIF_990 = "LOI n° 2015-990 du 6 août 2015 pour la croissance, l'activité et l'égalité des chances économiques "
+TEXTES = [
+    ("LEGITEXT000006069107", "JORFTEXT000000321876", "legi", "LOI", "Loi n° 89-461 du 6 juillet 1989 modifiant le code de procédure pénale et relatif à la détention provisoire", "89-461", "VIGUEUR", "1989-07-08", None, None),
+    ("LEGITEXT000006063787", "JORFTEXT000000880484", "legi", "DECRET", "Décret n°82-447 du 28 mai 1982 relatif à l'exercice du droit syndical dans la fonction publique.", "82-447", "ABROGE", "1983-01-01", "2025-02-01", None),
+    ("JORFTEXT000000880484", "JORFTEXT000000880484", "jorf", "DECRET", "Décret n° 82-447 du 28 mai 1982 relatif à l'exercice du droit syndical dans la fonction publique", "82-447", None, None, None, None),
+    ("LEGITEXT000006068830", "JORFTEXT000000501099", "legi", "LOI", "Loi n° 84-16 du 11 janvier 1984 portant dispositions statutaires relatives à la fonction publique de l'Etat (1).", "84-16", "ABROGE_DIFF", "1984-01-12", None, "La présente loi est abrogée à compter du 1er mars 2022, à l'exception de certains articles."),
+    ("LEGITEXT000030981713", "JORFTEXT000030978561", "legi", "LOI", RELATIF_990 + "(1)", "2015-990", "VIGUEUR", "2015-08-08", None, None),
+    ("JORFTEXT000030978561", "JORFTEXT000030978561", "jorf", "LOI", RELATIF_990 + "(1)", "2015-990", None, None, None, None),
+    ("JORFTEXT000031074032", "JORFTEXT000031074032", "jorf", "LOI", RELATIF_990 + "(rectificatif)", "2015-990", None, None, None, None),
+    ("LEGITEXT000030713876", "LEGITEXT000030713876", "legi", "DECRET", "Décret n° 90-780 du 31 août 1990 portant application de l'article 17-2 de la loi n° 89-462 du 6 juillet 1989", "90-780", "VIGUEUR", "1990-09-01", None, None),
+    ("LEGITEXT000021966338", "LEGITEXT000021966338", "legi", "ARRETE", "Arrêté du 5 mars 2010 modifiant l'arrêté du 24 novembre 2005", None, "VIGUEUR", "2010-03-06", None, None),
+    ("JORFTEXT900000000001", "JORFTEXT900000000001", "jorf", "ARRETE", "Arrêté du 5 mars 2010 portant nomination", None, None, None, None, None),
+    ("LEGITEXT000006069574", "LEGITEXT000006069574", "legi", "CODE", "Code général des impôts, annexe IV, CGIAN4.", None, "VIGUEUR", "1950-01-01", None, None),
+]
 NOTA_283 = ("Conformément à l'article 1 du Décret n° 2026-177 du 11 mars 2026, ces dispositions entrent en vigueur le lendemain "
             "de la publication dudit décret, soit le 14 mars 2026.\nConformément au 27° de l’article 9, à l'article 15 et à "
             "l’article 49 de l’ordonnance n° 2025-1247 du 17 décembre 2025, ces dispositions, à l’exception de celles "
@@ -84,6 +99,8 @@ class BaseEssai(unittest.TestCase):
             con.execute("insert into articles(id, base, texte_id, texte_titre, texte_nature, num, num_norm, contenu, nota, date_debut, date_fin, etat) "
                         "values (?,'legi',?,?,?,?,?,?,?,?,?,?)",
                         (aid, tid, titre, natures.get(tid, "CODE"), num, lc.norm_num(num), contenu, nota, debut, fin, etat))
+        con.executemany("insert or ignore into textes(id, cid, base, nature, titre, titrefull, num, etat, date_debut, date_fin, nota) "
+                        "values (?,?,?,?,?5,?5,?6,?7,?8,?9,?10)", TEXTES)
         lc.finalize(con)
         con.commit()
         con.close()
@@ -192,6 +209,69 @@ class VerifierReferences(BaseEssai):
                     "Loi n° 78-17 du 6 janvier 1978, article 999", "article 999 de la loi n° 78-17", "Loi, article 8"):
             with self.subTest(ref):
                 self.assertEqual(self.verifier(ref), (f"[INTROUVABLE] {ref} : ne pas citer cette référence\n", 1))
+
+    def test_texte_sans_article(self):
+        for ref, attendu in (
+                ("Loi n° 78-17 du 6 janvier 1978", "LEGITEXT000006068624"), ("loi 78-17", "LEGITEXT000006068624"),
+                ("la loi n° 78-17 du 6 janvier 1978 modifiée", "LEGITEXT000006068624"),
+                ("Loi n° 78-17 du 6 janvier 1978 dite Informatique et Libertés", "LEGITEXT000006068624"),
+                ("Loi n° 78-17 du 6 janvier 1978 relative à l\u2019informatique, aux fichiers et aux libertés", "LEGITEXT000006068624"),
+                ("Loi du 6 janvier 1978", "LEGITEXT000006068624"), ("Constitution du 4 octobre 1958", "LEGITEXT000006071194"),
+                ("Loi n° 2015-990 du 6 août 2015", "LEGITEXT000030981713"),
+                ("Décret n° 90-780 du 31 août 1990 portant application de l'article 17-2 de la loi n° 89-462 du 6 juillet 1989", "LEGITEXT000030713876"),
+                ("Code général des impôts", "LEGITEXT000006069577"), ("LEGITEXT000006068624", "LEGITEXT000006068624")):
+            with self.subTest(ref):
+                sortie, code = self.verifier(ref)
+                self.assertTrue(sortie.startswith("[OK] "), sortie)
+                self.assertIn(f"[{attendu}] https://www.legifrance.gouv.fr/", sortie)
+                self.assertEqual((sortie.count("\n"), code), (1, 0), sortie)
+                self.assertNotIn("None", sortie)
+
+    def test_texte_abroge(self):
+        sortie, code = self.verifier("Décret n° 82-447 du 28 mai 1982")
+        self.assertTrue(sortie.startswith("[ATTENTION plus en vigueur depuis le 01/02/2025] Décret n°82-447"), sortie)
+        self.assertEqual(code, 1)
+        self.assertTrue(self.verifier("Décret n° 82-447 du 28 mai 1982", "--date", "2020-01-01")[0].startswith("[OK]"))
+        # Abrogée en 2022 sauf certains articles, encore applicables : ni « OK », ni « plus en vigueur ».
+        sortie, _ = self.verifier("Loi n° 84-16 du 11 janvier 1984")
+        self.assertTrue(sortie.startswith("[ATTENTION abrogation partielle ou programmée] Loi n° 84-16"), sortie)
+        self.assertIn("contrôler l'article visé", sortie)
+
+    def test_texte_du_journal_officiel(self):
+        sortie, code = self.verifier("Arrêté du 5 mars 2010 portant nomination")
+        self.assertTrue(sortie.startswith("[OK] Arrêté du 5 mars 2010 portant nomination"), sortie)
+        self.assertIn("ne dit pas s'il est encore en vigueur", sortie)
+        self.assertEqual(code, 0)
+
+    def test_texte_ambigu(self):
+        for ref, ids in (("Loi du 6 juillet 1989", ("LEGITEXT000006069107", "LEGITEXT000006069108")),
+                         ("Arrêté du 5 mars 2010", ("LEGITEXT000021966338", "JORFTEXT900000000001"))):
+            with self.subTest(ref):
+                sortie, code = self.verifier(ref)
+                self.assertTrue(sortie.startswith(f"[ATTENTION 2 textes correspondent] {ref} : préciser"), sortie)
+                for i in ids:
+                    self.assertIn(i, sortie)
+                self.assertEqual(code, 1)
+
+    def test_texte_invente(self):
+        for ref in ("Loi n° 2099-1234 du 5 mars 2099", "Loi n° 78-17 du 12 mars 2004", "Décret n° 78-17 du 6 janvier 1978", "Loi", "Arrêté", "78-17",
+                    "Loi n° 78-17 du 6 janvier 1978 relative aux licornes", "Loi du 7 janvier 1978", "Code des licornes",
+                    # Un article absent ne doit pas devenir « OK » parce que son texte existe.
+                    "Loi n° 78-17 du 6 janvier 1978, article 999", "Loi n° 78-17 du 6 janvier 1978, 6", "Loi n° 2015-990, 6", "Loi n° 2015-990 1-1",
+                    "Décret n° 90-780, article 17-2", "article 17-2 du décret n° 90-780", "Décret n° 90-780, article 17-2 de la loi n° 89-462 du 6 juillet 1989",
+                    "Décret du 6 juillet 1989",  # date seulement citée dans le titre du décret n° 90-780
+                    "Code général des impôts 99999"):
+            with self.subTest(ref):
+                self.assertEqual(self.verifier(ref), (f"[INTROUVABLE] {ref} : ne pas citer cette référence\n", 1))
+
+    def test_citation_sans_article(self):
+        sortie, code = self.verifier("Loi n° 78-17 du 6 janvier 1978", "--quote", "nomme le Premier ministre")
+        self.assertIn("citation NON CONTRÔLÉE : préciser l'article", sortie)
+        self.assertEqual(code, 1)
+
+    def test_article_de_loi_par_date(self):
+        self.assertIn("LEGIARTI000047900072", self.verifier("article 25-8 de la loi du 6 juillet 1989")[0])
+        self.assertIn("LEGIARTI000054142440", self.verifier("Loi du 6 janvier 1978, article 8")[0])
 
     def test_article_avant_le_texte(self):
         for ref, aid in (("article 283 du Code général des impôts", "LEGIARTI000051214570"), ("l'article L111-1 du code de l'urbanisme", "LEGIARTI000031210169"),

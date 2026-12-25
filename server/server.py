@@ -131,7 +131,7 @@ async def lire_decision(identifiant: str, max_caracteres: int = 20000) -> str:
 
 @mcp.tool()
 async def verifier_references(references: list[str], date: str = "", citations: list[str] | None = None) -> str:
-    """Contrôle que chaque référence existe avant de la citer. references : « Code civil 1240 », « LEGIARTI000032041571 », « 21-21.185 », « ECLI:FR:... », « RGPD art. 17 », « règlement (UE) 2024/1689, article 50 », « C-131/12 ». citations : extraits censés figurer mot pour mot dans la référence de même rang. Toute ligne INTROUVABLE ou citation ABSENTE interdit la citation."""
+    """Contrôle que chaque référence existe avant de la citer. references : « Code civil 1240 », « loi n° 78-17 du 6 janvier 1978, article 8 », « loi n° 78-17 du 6 janvier 1978 », « LEGIARTI000032041571 », « 21-21.185 », « ECLI:FR:... », « RGPD art. 17 », « règlement (UE) 2024/1689, article 50 », « C-131/12 ». citations : extraits censés figurer mot pour mot dans la référence de même rang. Toute ligne INTROUVABLE ou citation ABSENTE interdit la citation. Une ligne ATTENTION dit quoi préciser ou signaler avant de citer."""
     args = list(references)
     for c in citations or []:
         args += ["--quote", c]
